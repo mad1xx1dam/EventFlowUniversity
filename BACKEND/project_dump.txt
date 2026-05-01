@@ -1,0 +1,2205 @@
+
+--- config.php.FullName ---
+
+<?php
+// config/config.php
+
+return [
+    'db' => [
+        'host' => '127.0.0.1',
+        'port' => '3306',
+        'dbname' => 'eventflow',
+        'user' => 'root', 
+        'password' => '', 
+        'charset' => 'utf8mb4'
+    ],
+    'jwt' => [
+        'secret' => 'your_super_secret_key_change_in_production',
+        'expiration' => 86400 // время жизни токена в секундах (24 часа)
+    ],
+    'smtp' => [
+        'host' => 'smtp.mail.ru',
+        'port' => 465,
+        'username' => 'your_email@mail.ru',
+        'password' => 'your_app_password',
+        'from_email' => 'your_email@mail.ru',
+        'from_name' => 'EventFlow Notifier'
+    ],
+    'app_url' => 'http://localhost/eventflow/frontend',
+    'upload_dir' => __DIR__ . '/../public/uploads/', 
+    'upload_url' => '/uploads/'
+];
+
+--- index.php.FullName ---
+
+<?php
+// public/index.php
+
+// подключаем автозагрузчик composer
+require_once __DIR__ . '/../vendor/autoload.php';
+
+// НАСТРОЙКА CORS 
+header("Access-Control-Allow-Origin: *");
+header("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS");
+header("Access-Control-Allow-Headers: Content-Type, Authorization");
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit(0);
+}
+
+// включаем отображение ошибок для удобства разработки
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
+error_reporting(E_ALL);
+
+use App\Core\Request;
+use App\Core\Router;
+use App\Core\Response;
+use App\Middleware\AuthMiddleware;
+use App\Controllers\AdminController;
+use App\Controllers\AuthController;
+use App\Controllers\EventController;
+use App\Controllers\GuestController;
+use App\Controllers\UploadController;
+use App\Controllers\PollController;
+use App\Middleware\RoleMiddleware;
+
+// инициализация ядра
+$request = new Request();
+$router = new Router();
+
+// действия только для админа
+$router->add('GET', '/api/admin/users', [AdminController::class, 'getAllUsers'], [AuthMiddleware::class, [RoleMiddleware::class, ['ADMIN']]]);
+$router->add('PUT', '/api/admin/users/{id}/status', [AdminController::class, 'toggleStatus'], [AuthMiddleware::class, [RoleMiddleware::class, ['ADMIN']]]);
+$router->add('PUT', '/api/admin/users/{id}/role', [AdminController::class, 'changeRole'], [AuthMiddleware::class, [RoleMiddleware::class, ['ADMIN']]]);
+$router->add('POST', '/api/admin/users', [AdminController::class, 'createUser'], [AuthMiddleware::class, [RoleMiddleware::class, ['ADMIN']]]);
+
+// аутентификация, регистрация 
+$router->add('POST', '/api/auth/login', [AuthController::class, 'login']);
+$router->add('POST', '/api/auth/register', [AuthController::class, 'register']);
+$router->add('POST', '/api/auth/verify', [AuthController::class, 'verify']);
+
+// мероприятия
+$router->add('GET', '/api/events/{id}', [EventController::class, 'getOne'], [AuthMiddleware::class]);
+$router->add('POST', '/api/events', [EventController::class, 'create'], [AuthMiddleware::class]);
+$router->add('PUT', '/api/events/{id}', [EventController::class, 'update'], [AuthMiddleware::class]);
+$router->add('DELETE', '/api/events/{id}', [EventController::class, 'delete'], [AuthMiddleware::class]);
+$router->add('GET', '/api/events/{id}/guests/stats', [GuestController::class, 'getCreatorStats'], [AuthMiddleware::class]);
+$router->add('GET', '/api/events/my', [EventController::class, 'getMyEvents'], [AuthMiddleware::class]);
+$router->add('GET', '/api/events/stats', [EventController::class, 'getStats'], [AuthMiddleware::class]);
+
+// приглашения
+$router->add('POST', '/api/events/{id}/guests', [GuestController::class, 'invite'], [AuthMiddleware::class]);
+$router->add('GET', '/api/guests/link/{token}', [GuestController::class, 'getGuestInfo']);
+$router->add('POST', '/api/guests/link/{token}/rsvp', [GuestController::class, 'respondRsvp']);
+$router->add('GET', '/api/guests/link/{token}/stats', [GuestController::class, 'getPublicStats']);
+
+// голосования
+$router->add('POST', '/api/events/{id}/polls', [PollController::class, 'create'], [AuthMiddleware::class]);
+$router->add('GET', '/api/events/{id}/polls', [PollController::class, 'getPolls'], [AuthMiddleware::class]);
+$router->add('POST', '/api/polls/{id}/vote', [PollController::class, 'vote'], [AuthMiddleware::class]);
+$router->add('GET', '/api/polls/{id}/stats', [PollController::class, 'getStats']); 
+
+// загрузки
+$router->add('POST', '/api/upload', [UploadController::class, 'uploadImage'], [AuthMiddleware::class]);
+
+// глобальный перехват ошибок, чтобы API всегда отвечало JSON форматом
+use App\Core\HttpException;
+use Throwable;
+
+try {
+    $router->dispatch($request);
+} catch (HttpException $e) {
+    // контролируемая бизнес-ошибка (неверный пароль, занятый email и т.д.)
+    Response::error($e->getMessage(), $e->getStatusCode());
+} catch (Throwable $e) {
+    // непредвиденный сбой
+    Response::error("Внутренняя ошибка сервера: " . $e->getMessage(), 500);
+}
+
+--- AdminController.php.FullName ---
+
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Services\AdminService;
+use App\Core\HttpException;
+
+class AdminController {
+    private AdminService $adminService;
+
+    public function __construct() {
+        $this->adminService = new AdminService();
+    }
+
+    public function getAllUsers(Request $request): void {
+        $users = $this->adminService->getAllUsers();
+        Response::json([
+            'data' => array_map(fn($user) => $user->toArray(), $users)
+        ]);
+    }
+
+    public function toggleStatus(Request $request, string $id): void {
+        $adminId = $request->getAttribute('user_id');
+        $this->adminService->toggleUserStatus($adminId, (int)$id);
+        Response::json(['message' => 'Статус пользователя изменен']);
+    }
+
+    public function changeRole(Request $request, string $id): void {
+        $adminId = $request->getAttribute('user_id');
+        $data = $request->getJsonBody();
+        if (empty($data['role'])) throw new HttpException("Роль не указана", 400);
+        
+        $this->adminService->changeUserRole($adminId, (int)$id, $data['role']);
+        Response::json(['message' => 'Роль пользователя изменена']);
+    }
+
+    public function createUser(Request $request): void {
+        $this->adminService->createUser($request->getJsonBody());
+        Response::json(['message' => 'Пользователь создан, письмо отправлено'], 201);
+    }
+}
+
+--- AuthController.php.FullName ---
+
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Core\HttpException;
+use App\Services\AuthService;
+
+class AuthController {
+    private AuthService $authService;
+
+    public function __construct() {
+        $this->authService = new AuthService();
+    }
+
+    public function register(Request $request): void {
+        $data = $request->getJsonBody();
+        $user = $this->authService->register($data);
+        
+        Response::json([
+            'message' => 'Регистрация успешна',
+            'user_id' => $user->id
+        ], 201);
+    }
+
+    public function login(Request $request): void {
+        $data = $request->getJsonBody();
+        $result = $this->authService->login($data['email'] ?? '', $data['password'] ?? '');
+        
+        Response::json([
+            'message' => 'Успешный вход',
+            'data' => $result
+        ]);
+    }
+
+    public function verify(Request $request): void {
+        $data = $request->getJsonBody();
+        
+        if (empty($data['token'])) {
+            throw new HttpException("Токен обязателен", 400);
+        }
+
+        $this->authService->verifyEmail($data['token']);
+        
+        Response::json([
+            'message' => 'Email успешно подтвержден'
+        ]);
+    }
+}
+
+--- EventController.php.FullName ---
+
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Services\EventService;
+
+class EventController {
+    private EventService $eventService;
+
+    public function __construct() {
+        $this->eventService = new EventService();
+    }
+
+    public function create(Request $request): void {
+        $data = $request->getJsonBody();
+        
+        // Достаем ID пользователя, который был извлечен из JWT-токена в Middleware
+        $creatorId = $request->getAttribute('user_id'); 
+        
+        $event = $this->eventService->createEvent($creatorId, $data);
+        
+        Response::json([
+            'message' => 'Мероприятие успешно создано',
+            'data' => $event->toArray() 
+        ], 201);
+    }
+
+    public function getOne(Request $request, string $id): void {
+        $event = $this->eventService->getEventById((int)$id);
+        
+        Response::json([
+            'data' => $event->toArray()
+        ]);
+    }
+
+    public function update(Request $request, string $id): void {
+        $data = $request->getJsonBody();
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+        
+        $event = $this->eventService->updateEvent((int)$id, $userId, $userRole, $data);
+        
+        Response::json([
+            'message' => 'Мероприятие обновлено',
+            'data' => $event->toArray()
+        ]);
+    }
+
+    public function delete(Request $request, string $id): void {
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+        
+        $this->eventService->deleteEvent((int)$id, $userId, $userRole);
+        
+        Response::json([
+            'message' => 'Мероприятие удалено'
+        ]);
+    }
+
+    public function getStats(Request $request): void {
+        $userId = $request->getAttribute('user_id');
+        $userEmail = $request->getAttribute('user_email');
+        
+        $stats = $this->eventService->getDashboardStats($userId, $userEmail);
+
+        Response::json([
+            'data' => $stats
+        ]);
+    }
+
+    public function getMyEvents(Request $request): void {
+        $userId = $request->getAttribute('user_id');
+        
+        $page = isset($_GET['page']) ? max(1, (int)$_GET['page']) : 1;
+        $limit = isset($_GET['limit']) ? max(1, (int)$_GET['limit']) : 10;
+
+        $result = $this->eventService->getUserEvents($userId, $page, $limit);
+        
+        Response::json([
+            'meta' => [
+                'page' => $page,
+                'limit' => $limit,
+                'count' => count($result['items']),
+                'total' => $result['total']
+            ],
+            'data' => $result['items']
+        ]);
+    }
+}
+
+--- GuestController.php.FullName ---
+
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Services\InvitationService;
+
+class GuestController {
+    private InvitationService $invitationService;
+
+    public function __construct() {
+        $this->invitationService = new InvitationService();
+    }
+
+    public function invite(Request $request, string $eventId): void {
+        $data = $request->getJsonBody();
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+
+        $emails = $data['emails'] ?? null;
+
+        $result = $this->invitationService->inviteGuests((int)$eventId, $userId, $userRole, $emails);
+
+        Response::json([
+            'message' => 'Приглашения успешно отправлены',
+            'data' => $result
+        ]);
+    }
+
+    public function getGuestInfo(Request $request, string $guestToken): void {
+        $data = $this->invitationService->getEventByGuestToken($guestToken);
+        Response::json(['data' => $data]);
+    }
+
+    public function respondRsvp(Request $request, string $guestToken): void {
+        $data = $request->getJsonBody();
+        $status = $data['status'] ?? null;
+
+        $this->invitationService->updateRsvp($guestToken, $status);
+
+        Response::json(['message' => 'Ваш ответ сохранен']);
+    }
+
+    public function getCreatorStats(Request $request, string $eventId): void {
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+        $data = $this->invitationService->getCreatorGuestStats((int)$eventId, $userId, $userRole);
+        Response::json(['data' => $data]);
+    }
+
+    public function getPublicStats(Request $request, string $guestToken): void {
+        $data = $this->invitationService->getGuestRsvpStats($guestToken);
+        Response::json(['data' => $data]);
+    }
+}
+
+--- PollController.php.FullName ---
+
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Services\PollService;
+
+class PollController {
+    private PollService $pollService;
+
+    public function __construct() {
+        $this->pollService = new PollService();
+    }
+
+    public function create(Request $request, string $eventId): void {
+        $data = $request->getJsonBody();
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+
+        $question = $data['question'] ?? '';
+        $options = $data['options'] ?? null;
+
+        $poll = $this->pollService->createPoll((int)$eventId, $userId, $userRole, $question, $options);
+
+        Response::json([
+            'message' => 'опрос успешно создан',
+            'data' => $poll->toArray()
+        ], 201);
+    }
+
+    public function getPolls(Request $request, string $eventId): void {
+        $polls = $this->pollService->getEventPolls((int)$eventId);
+        
+        Response::json([
+            'data' => array_map(fn($p) => $p->toArray(), $polls)
+        ]);
+    }
+
+    public function vote(Request $request, string $pollId): void {
+        $data = $request->getJsonBody();
+        $userId = $request->getAttribute('user_id');
+        $userRole = $request->getAttribute('user_role');
+        $optionId = $data['option_id'] ?? 0;
+
+        $this->pollService->vote((int)$pollId, (int)$optionId, $userId, $userRole);
+
+        Response::json(['message' => 'голос учтен']);
+    }
+
+    public function getStats(Request $request, string $pollId): void {
+        $stats = $this->pollService->getPollStats((int)$pollId);
+        Response::json(['data' => $stats]);
+    }
+}
+
+--- UploadController.php.FullName ---
+
+// src/Controllers/UploadController.php
+<?php
+namespace App\Controllers;
+
+use App\Core\Request;
+use App\Core\Response;
+use App\Services\UploadService;
+
+class UploadController {
+    private UploadService $uploadService;
+
+    public function __construct() {
+        $this->uploadService = new UploadService();
+    }
+
+    public function uploadImage(Request $request): void {
+        $file = $_FILES['image'] ?? null;
+        $userId = $request->getAttribute('user_id'); 
+        
+        $url = $this->uploadService->uploadImage($file, $userId);
+
+        Response::json([
+            'message' => 'Файл загружен',
+            'url' => $url
+        ], 201);
+    }
+}
+
+--- Config.php.FullName ---
+
+<?php
+namespace App\Core;
+
+class Config {
+    private static ?array $settings = null;
+
+    public static function get(string $key = null) {
+        if (self::$settings === null) {
+            self::$settings = require __DIR__ . '/../../config/config.php';
+        }
+        if ($key === null) {
+            return self::$settings;
+        }
+        return self::$settings[$key] ?? null;
+    }
+}
+
+--- Database.php.FullName ---
+
+<?php
+namespace App\Core;
+
+use PDO;
+use PDOException;
+
+class Database {
+    private static ?PDO $connection = null;
+
+    public static function getConnection(): PDO {
+        if (self::$connection === null) {
+            $config = Config::get('db');
+            $dsn = "mysql:host={$config['host']};port={$config['port']};dbname={$config['dbname']};charset={$config['charset']}";
+            
+            try {
+                self::$connection = new PDO($dsn, $config['user'], $config['password'], [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                    PDO::ATTR_EMULATE_PREPARES => false,
+                ]);
+            } catch (PDOException $e) {
+                die("Database connection failed: " . $e->getMessage());
+            }
+        }
+        return self::$connection;
+    }
+}
+
+--- HttpException.php.FullName ---
+
+<?php
+namespace App\Core;
+
+use Exception;
+
+class HttpException extends Exception {
+    private int $statusCode;
+
+    public function __construct(string $message, int $statusCode = 400) {
+        parent::__construct($message);
+        $this->statusCode = $statusCode;
+    }
+
+    public function getStatusCode(): int {
+        return $this->statusCode;
+    }
+}
+
+--- Request.php.FullName ---
+
+<?php
+namespace App\Core;
+
+class Request {
+    private array $attributes = [];
+
+    public function getMethod(): string {
+        return $_SERVER['REQUEST_METHOD'];
+    }
+
+    public function getUri(): string {
+        $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+        $scriptName = $_SERVER['SCRIPT_NAME'];
+        $basePath = str_replace('/index.php', '', $scriptName);
+        
+        if (str_starts_with($uri, $basePath)) {
+            $uri = substr($uri, strlen($basePath));
+        }
+        return $uri ?: '/';
+    }
+
+    public function getJsonBody(): array {
+        $json = file_get_contents('php://input');
+        if (empty($json)) {
+            return [];
+        }
+        
+        $data = json_decode($json, true);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            throw new HttpException("неверный формат JSON", 400);
+        }
+        return $data;
+    }
+
+    public function getHeader(string $name): ?string {
+        $headers = $this->getAllHeaders();
+        $headers = array_change_key_case($headers, CASE_LOWER);
+        return $headers[strtolower($name)] ?? null;
+    }
+
+    private function getAllHeaders(): array {
+        if (function_exists('getallheaders')) {
+            return getallheaders();
+        }
+        
+        $headers = [];
+        foreach ($_SERVER as $name => $value) {
+            if (str_starts_with($name, 'HTTP_')) {
+                $headerName = str_replace(' ', '-', ucwords(strtolower(str_replace('_', ' ', substr($name, 5)))));
+                $headers[$headerName] = $value;
+            }
+        }
+        return $headers;
+    }
+
+    public function setAttribute(string $key, mixed $value): void {
+        $this->attributes[$key] = $value;
+    }
+
+    public function getAttribute(string $key): mixed {
+        return $this->attributes[$key] ?? null;
+    }
+}
+
+--- Response.php.FullName ---
+
+<?php
+// src/Core/Response.php
+namespace App\Core;
+
+class Response {
+    public static function json(array $data, int $statusCode = 200): void {
+        http_response_code($statusCode);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($data, JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    public static function error(string $message, int $statusCode = 400): void {
+        self::json(['error' => $message], $statusCode);
+    }
+}
+
+--- Router.php.FullName ---
+
+<?php
+namespace App\Core;
+
+class Router {
+    private array $routes = [];
+
+    public function add(string $method, string $path, array $handler, array $middlewares = []): void {
+        $pathRegex = preg_replace('/\{[a-zA-Z0-9_]+\}/', '([a-zA-Z0-9_-]+)', $path);
+        $this->routes[] = [
+            'method' => $method,
+            'path' => '#^' . $pathRegex . '$#',
+            'handler' => $handler,
+            'middlewares' => $middlewares
+        ];
+    }
+
+    public function dispatch(Request $request): void {
+        $uri = $request->getUri();
+        $method = $request->getMethod();
+
+        foreach ($this->routes as $route) {
+            if ($route['method'] === $method && preg_match($route['path'], $uri, $matches)) {
+                array_shift($matches);
+                
+                foreach ($route['middlewares'] as $middlewareDef) {
+                    // проверяем, передан ли массив с параметрами или просто имя класса
+                    if (is_array($middlewareDef)) {
+                        $middlewareClass = $middlewareDef[0];
+                        $params = $middlewareDef[1];
+                        $middleware = new $middlewareClass();
+                        $middleware->handle($request, $params);
+                    } else {
+                        $middlewareClass = $middlewareDef;
+                        $middleware = new $middlewareClass();
+                        $middleware->handle($request);
+                    }
+                }
+                
+                $controllerName = $route['handler'][0];
+                $action = $route['handler'][1];
+                
+                $controller = new $controllerName();
+                call_user_func_array([$controller, $action], [$request, ...$matches]);
+                return;
+            }
+        }
+
+        throw new HttpException("Маршрут не найден", 404);
+    }
+}
+
+--- AuthMiddleware.php.FullName ---
+
+<?php
+namespace App\Middleware;
+
+use App\Core\Request;
+use App\Core\HttpException;
+use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
+use Throwable;
+use App\Core\Config;
+use App\Repositories\UserRepository; 
+
+class AuthMiddleware {
+    public function handle(Request $request): void {
+        $authHeader = $request->getHeader('Authorization');
+        
+        if (!$authHeader || !preg_match('/Bearer\s(\S+)/', $authHeader, $matches)) {
+            throw new HttpException("Отсутствует токен авторизации", 401);
+        }
+
+        $token = $matches[1];
+        $jwtConfig = Config::get('jwt'); 
+        
+        try {
+            $decoded = JWT::decode($token, new Key($jwtConfig['secret'], 'HS256'));
+            
+            // проверяем актуальный статус пользователя в базе данных
+            $userRepo = new UserRepository();
+            $user = $userRepo->findById((int)$decoded->sub);
+            
+            if (!$user) {
+                throw new HttpException("Пользователь не найден", 401);
+            }
+            if (!$user->enabled) {
+                throw new HttpException("Ваш аккаунт заблокирован администратором", 403);
+            }
+            
+            $request->setAttribute('user_id', $decoded->sub);
+            $request->setAttribute('user_role', $decoded->role);
+            $request->setAttribute('user_email', $decoded->email ?? '');
+                        
+        } catch (Throwable $e) {
+            throw new HttpException("Недействительный или просроченный токен: " . $e->getMessage(), 401);
+        }
+    }
+}
+
+--- RoleMiddleware.php.FullName ---
+
+<?php
+namespace App\Middleware;
+
+use App\Core\Request;
+use App\Core\HttpException;
+
+class RoleMiddleware {
+    public function handle(Request $request, array $allowedRoles = []): void {
+        $userRole = $request->getAttribute('user_role');
+
+        if (!$userRole) {
+            throw new HttpException("Пользователь не авторизован", 401);
+        }
+
+        if (!in_array($userRole, $allowedRoles)) {
+            throw new HttpException("Недостаточно прав для выполнения операции", 403);
+        }
+    }
+}
+
+--- Event.php.FullName ---
+
+<?php
+namespace App\Models;
+
+use DateTimeImmutable;
+use Exception;
+
+class Event {
+    public ?int $id = null;
+    public int $creator_id;
+    public ?User $creator = null; // Опциональный объект создателя
+    public string $title;
+    public ?string $description;
+    public DateTimeImmutable $starts_at; 
+    public string $address;
+    public ?float $lat;
+    public ?float $lon;
+    public ?string $poster_path;
+    public EventStatus $status;
+    public DateTimeImmutable $created_at;
+    public DateTimeImmutable $updated_at;
+
+    public static function fromArray(array $data): self {
+        $event = new self();
+        $event->id = (int)($data['id'] ?? 0) ?: null;
+        $event->creator_id = (int)$data['creator_id'];
+        $event->title = $data['title'];
+        $event->description = $data['description'] ?? null;
+        
+        try {
+            $event->starts_at = new DateTimeImmutable($data['starts_at']);
+            $event->created_at = new DateTimeImmutable($data['created_at']);
+            $event->updated_at = new DateTimeImmutable($data['updated_at']);
+        } catch (Exception $e) {
+            $event->starts_at = new DateTimeImmutable(); 
+            $event->created_at = new DateTimeImmutable();
+            $event->updated_at = new DateTimeImmutable();
+        }
+
+        $event->address = $data['address'];
+        $event->lat = isset($data['lat']) ? (float)$data['lat'] : null;
+        $event->lon = isset($data['lon']) ? (float)$data['lon'] : null;
+        $event->poster_path = $data['poster_path'] ?? null;
+        $event->status = EventStatus::from($data['status'] ?? 'ACTIVE');
+        
+        // Если запрос в БД сделал JOIN и принес данные пользователя
+        if (isset($data['creator_name'], $data['creator_email'])) {
+            $user = new User();
+            $user->id = $event->creator_id;
+            $user->name = $data['creator_name'];
+            $user->email = $data['creator_email'];
+            $event->creator = $user;
+        }
+        
+        return $event;
+    }
+
+    public function toArray(): array {
+        $result = [
+            'id' => $this->id,
+            'title' => $this->title,
+            'description' => $this->description,
+            'starts_at' => $this->starts_at->format('c'), 
+            'address' => $this->address,
+            'lat' => $this->lat,
+            'lon' => $this->lon,
+            'poster_path' => $this->poster_path,
+            'status' => $this->status->value
+        ];
+
+        // Если создатель загружен, вкладываем его в JSON
+        if ($this->creator) {
+            $result['creator'] = [
+                'id' => $this->creator->id,
+                'name' => $this->creator->name,
+                'email' => $this->creator->email
+            ];
+        } else {
+            // Если нет, отдаем просто ID (на всякий случай)
+            $result['creator_id'] = $this->creator_id;
+        }
+
+        return $result;
+    }
+}
+
+--- EventGuest.php.FullName ---
+
+<?php
+namespace App\Models;
+
+use DateTimeImmutable;
+
+class EventGuest {
+    public ?int $id = null;
+    public int $event_id;
+    public ?int $registered_user_id = null;
+    public string $guest_email;
+    public string $guest_token;
+    public RsvpStatus $rsvp_status;
+    public bool $token_active;
+    public DateTimeImmutable $invited_at;
+    public ?DateTimeImmutable $responded_at = null;
+
+    public static function fromArray(array $data): self {
+        $guest = new self();
+        $guest->id = (int)$data['id'];
+        $guest->event_id = (int)$data['event_id'];
+        $guest->registered_user_id = isset($data['registered_user_id']) ? (int)$data['registered_user_id'] : null;
+        $guest->guest_email = $data['guest_email'];
+        $guest->guest_token = $data['guest_token'];
+        $guest->rsvp_status = RsvpStatus::from($data['rsvp_status']);
+        $guest->token_active = (bool)$data['token_active'];
+        
+        $guest->invited_at = new DateTimeImmutable($data['invited_at']);
+        if (!empty($data['responded_at'])) {
+            $guest->responded_at = new DateTimeImmutable($data['responded_at']);
+        }
+        
+        return $guest;
+    }
+
+    public function toArray(): array {
+        return [
+            'id' => $this->id,
+            'event_id' => $this->event_id,
+            'guest_email' => $this->guest_email,
+            'rsvp_status' => $this->rsvp_status->value,
+            'invited_at' => $this->invited_at->format('c'),
+            'responded_at' => $this->responded_at ? $this->responded_at->format('c') : null
+        ];
+    }
+}
+
+--- EventStatus.php.FullName ---
+
+<?php
+namespace App\Models;
+
+enum EventStatus: string {
+    case ACTIVE = 'ACTIVE';
+    case CANCELED = 'CANCELED';
+}
+
+--- Poll.php.FullName ---
+
+<?php
+namespace App\Models;
+
+class Poll {
+    public ?int $id = null;
+    public int $event_id;
+    public string $question;
+    public array $options = [];
+
+    public static function fromArray(array $data): self {
+        $poll = new self();
+        $poll->id = (int)$data['id'];
+        $poll->event_id = (int)$data['event_id'];
+        $poll->question = $data['question'];
+        return $poll;
+    }
+
+    public function toArray(): array {
+        return [
+            'id' => $this->id,
+            'question' => $this->question,
+            'options' => array_map(fn($opt) => $opt->toArray(), $this->options)
+        ];
+    }
+}
+
+--- PollOption.php.FullName ---
+
+<?php
+namespace App\Models;
+
+class PollOption {
+    public ?int $id = null;
+    public int $poll_id;
+    public string $text;
+    public int $votes_count = 0;
+
+    public static function fromArray(array $data): self {
+        $option = new self();
+        $option->id = (int)$data['id'];
+        $option->poll_id = (int)$data['poll_id'];
+        $option->text = $data['option_text'];
+        $option->votes_count = (int)($data['votes_count'] ?? 0);
+        return $option;
+    }
+
+    public function toArray(): array {
+        return [
+            'id' => $this->id,
+            'text' => $this->text,
+            'votes_count' => $this->votes_count
+        ];
+    }
+}
+
+--- RsvpStatus.php.FullName ---
+
+<?php
+namespace App\Models;
+
+enum RsvpStatus: string {
+    case PENDING = 'PENDING';
+    case ACCEPTED = 'ACCEPTED';
+    case DECLINED = 'DECLINED';
+}
+
+--- User.php.FullName ---
+
+<?php
+namespace App\Models;
+
+class User {
+    public ?int $id = null;
+    public string $name;
+    public string $email;
+    public string $password_hash;
+    public UserRole $role;
+    public bool $email_verified;
+    public bool $enabled;
+    public string $created_at;
+    public string $updated_at;
+
+    public static function fromArray(array $data): self {
+        $user = new self();
+        $user->id = (int)$data['id'];
+        $user->name = $data['name'];
+        $user->email = $data['email'];
+        $user->password_hash = $data['password_hash'];
+        $user->role = UserRole::from($data['role_code']);
+        $user->email_verified = (bool)$data['email_verified'];
+        $user->enabled = (bool)$data['enabled'];
+        $user->created_at = $data['created_at'];
+        $user->updated_at = $data['updated_at'];
+        return $user;
+    }
+
+    public function toArray(): array {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'email' => $this->email,
+            'role' => $this->role->value,
+            'email_verified' => $this->email_verified,
+            'enabled' => $this->enabled,
+            'created_at' => $this->created_at,
+            'updated_at' => $this->updated_at
+        ];
+    }
+}
+
+--- UserRole.php.FullName ---
+
+<?php
+namespace App\Models;
+
+enum UserRole: string {
+    case ADMIN = 'ADMIN';
+    case EDITOR = 'EDITOR';
+    case USER = 'USER';
+}
+
+--- EventRepository.php.FullName ---
+
+<?php
+namespace App\Repositories;
+
+use App\Core\Database;
+use App\Models\Event;
+use PDO;
+use Exception;
+
+class EventRepository {
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = Database::getConnection();
+    }
+
+    public function create(Event $event): Event {
+        $sql = "INSERT INTO events (creator_id, title, description, starts_at, address, lat, lon, status, created_at, updated_at) 
+                VALUES (:creator_id, :title, :description, :starts_at, :address, :lat, :lon, :status, NOW(), NOW())";
+        
+        $stmt = $this->db->prepare($sql);
+        
+        $success = $stmt->execute([
+            'creator_id' => $event->creator_id,
+            'title' => $event->title,
+            'description' => $event->description,
+            'starts_at' => $event->starts_at->format('Y-m-d H:i:s'), 
+            'address' => $event->address,
+            'lat' => $event->lat,
+            'lon' => $event->lon,
+            'status' => $event->status->value
+        ]);
+
+        if (!$success) {
+            throw new Exception("Ошибка при сохранении мероприятия в базу");
+        }
+
+        $event->id = (int)$this->db->lastInsertId();
+        return $event;
+    }
+
+    public function findById(int $id): ?Event {
+        // Делаем JOIN, чтобы достать имя и почту создателя
+        $sql = "SELECT e.*, 
+                       u.name AS creator_name, 
+                       u.email AS creator_email 
+                FROM events e
+                JOIN users u ON e.creator_id = u.id
+                WHERE e.id = :id LIMIT 1";
+                
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        $data = $stmt->fetch();
+        
+        return $data ? Event::fromArray($data) : null;
+    }
+
+    public function update(Event $event): void {
+        $sql = "UPDATE events 
+                SET title = :title, 
+                    description = :description, 
+                    starts_at = :starts_at, 
+                    address = :address, 
+                    lat = :lat, 
+                    lon = :lon, 
+                    status = :status,
+                    updated_at = NOW() 
+                WHERE id = :id";
+        
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([
+            'id' => $event->id,
+            'title' => $event->title,
+            'description' => $event->description,
+            'starts_at' => $event->starts_at->format('Y-m-d H:i:s'),
+            'address' => $event->address,
+            'lat' => $event->lat,
+            'lon' => $event->lon,
+            'status' => $event->status->value
+        ]);
+    }
+
+    public function delete(int $id): void {
+        $stmt = $this->db->prepare("UPDATE events SET status = 'CANCELED' WHERE id = :id");
+        $stmt->execute(['id' => $id]);
+    }
+
+    public function getCreatedEventsStats(int $userId): array {
+        $sql = "SELECT
+                    COUNT(id) as total,
+                    SUM(CASE WHEN starts_at > NOW() AND status = 'ACTIVE' THEN 1 ELSE 0 END) as future_active,
+                    SUM(CASE WHEN starts_at <= NOW() AND status = 'ACTIVE' THEN 1 ELSE 0 END) as past_active,
+                    SUM(CASE WHEN status = 'CANCELED' THEN 1 ELSE 0 END) as canceled
+                FROM events 
+                WHERE creator_id = :user_id";
+        
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['user_id' => $userId]);
+        $stats = $stmt->fetch();
+
+        return [
+            'total' => (int)($stats['total'] ?? 0),
+            'future_active' => (int)($stats['future_active'] ?? 0),
+            'past_active' => (int)($stats['past_active'] ?? 0),
+            'canceled' => (int)($stats['canceled'] ?? 0)
+        ];
+    }
+
+    public function getUserEvents(int $userId, int $page = 1, int $limit = 10): array {
+        $offset = ($page - 1) * $limit;
+        
+        $sql = "SELECT * FROM events 
+                WHERE creator_id = :user_id 
+                ORDER BY starts_at DESC 
+                LIMIT :limit OFFSET :offset";
+        
+        $stmt = $this->db->prepare($sql);
+        // Для LIMIT и OFFSET в PDO часто нужно явно указывать тип INT
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        
+        $data = $stmt->fetchAll();
+        
+        // Превращаем массив строк из БД в массив красивых массивов для JSON
+        return array_map(function($row) {
+            return Event::fromArray($row)->toArray();
+        }, $data);
+    }
+
+    public function getUserEventsCount(int $userId): int {
+        $stmt = $this->db->prepare("SELECT COUNT(*) FROM events WHERE creator_id = :user_id");
+        $stmt->execute(['user_id' => $userId]);
+        return (int)$stmt->fetchColumn();
+    }
+}
+
+--- GuestRepository.php.FullName ---
+
+<?php
+namespace App\Repositories;
+
+use App\Core\Database;
+use App\Models\EventGuest;
+use PDO;
+
+class GuestRepository {
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = Database::getConnection();
+    }
+
+    public function create(EventGuest $guest): void {
+        $sql = "INSERT INTO event_guests (event_id, registered_user_id, guest_email, guest_token, rsvp_status, invited_at) 
+                VALUES (:event_id, :user_id, :email, :token, :status, NOW())
+                ON DUPLICATE KEY UPDATE 
+                    token_active = 1, 
+                    guest_token = VALUES(guest_token), 
+                    invited_at = NOW()";
+                
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([
+            'event_id' => $guest->event_id,
+            'user_id' => $guest->registered_user_id,
+            'email' => $guest->guest_email,
+            'token' => $guest->guest_token,
+            'status' => $guest->rsvp_status->value
+        ]);
+    }
+
+    public function findByToken(string $token): ?EventGuest {
+        $stmt = $this->db->prepare("SELECT * FROM event_guests WHERE guest_token = :token AND token_active = 1 LIMIT 1");
+        $stmt->execute(['token' => $token]);
+        $data = $stmt->fetch();
+        
+        return $data ? EventGuest::fromArray($data) : null;
+    }
+
+    public function updateRsvp(int $id, string $status): void {
+        $sql = "UPDATE event_guests 
+                SET rsvp_status = :status, responded_at = NOW() 
+                WHERE id = :id";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([
+            'status' => $status,
+            'id' => $id
+        ]);
+    }
+
+    public function getRsvpStats(int $eventId): array {
+        $sql = "SELECT rsvp_status, COUNT(id) as count 
+                FROM event_guests 
+                WHERE event_id = :event_id AND token_active = 1 
+                GROUP BY rsvp_status";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['event_id' => $eventId]);
+        
+        $stats = ['PENDING' => 0, 'ACCEPTED' => 0, 'DECLINED' => 0, 'TOTAL' => 0];
+        foreach ($stmt->fetchAll() as $row) {
+            $stats[$row['rsvp_status']] = (int)$row['count'];
+            $stats['TOTAL'] += (int)$row['count'];
+        }
+        return $stats;
+    }
+
+    public function getGuestsList(int $eventId): array {
+        $sql = "SELECT id, guest_email, rsvp_status, invited_at, responded_at 
+                FROM event_guests 
+                WHERE event_id = :event_id AND token_active = 1
+                ORDER BY invited_at DESC";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['event_id' => $eventId]);
+        return $stmt->fetchAll();
+    }
+
+    public function getUserInvitationStats(string $email): array {
+        $sql = "SELECT 
+                    COUNT(eg.id) as total,
+                    SUM(CASE WHEN eg.rsvp_status = 'ACCEPTED' THEN 1 ELSE 0 END) as accepted,
+                    SUM(CASE WHEN eg.rsvp_status = 'PENDING' AND e.starts_at > NOW() THEN 1 ELSE 0 END) as pending,
+                    SUM(CASE WHEN eg.rsvp_status = 'DECLINED' THEN 1 ELSE 0 END) as declined,
+                    SUM(CASE WHEN e.starts_at <= NOW() THEN 1 ELSE 0 END) as past
+                FROM event_guests eg
+                JOIN events e ON eg.event_id = e.id
+                WHERE eg.guest_email = :email AND eg.token_active = 1";
+        
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['email' => $email]);
+        $stats = $stmt->fetch();
+
+        return [
+            'total' => (int)($stats['total'] ?? 0),
+            'accepted' => (int)($stats['accepted'] ?? 0),
+            'pending' => (int)($stats['pending'] ?? 0),
+            'declined' => (int)($stats['declined'] ?? 0),
+            'past' => (int)($stats['past'] ?? 0)
+        ];
+    }
+
+    public function isUserAcceptedGuest(int $eventId, int $userId): bool {
+        $stmt = $this->db->prepare("SELECT id FROM event_guests WHERE event_id = :event_id AND registered_user_id = :user_id AND rsvp_status = 'ACCEPTED' AND token_active = 1 LIMIT 1");
+        $stmt->execute(['event_id' => $eventId, 'user_id' => $userId]);
+        return (bool)$stmt->fetch();
+    }
+
+    public function linkUserToGuests(string $email, int $userId): void {
+        $stmt = $this->db->prepare("UPDATE event_guests SET registered_user_id = :user_id WHERE guest_email = :email AND registered_user_id IS NULL");
+        $stmt->execute(['user_id' => $userId, 'email' => $email]);
+    }
+}
+
+--- PollRepository.php.FullName ---
+
+<?php
+namespace App\Repositories;
+
+use App\Core\Database;
+use App\Models\Poll;
+use PDO;
+use Exception;
+
+class PollRepository {
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = Database::getConnection();
+    }
+
+    public function createPoll(Poll $poll): Poll {
+        $this->db->beginTransaction();
+        
+        try {
+            $stmt = $this->db->prepare("INSERT INTO polls (event_id, question, created_at) VALUES (:event_id, :question, NOW())");
+            $stmt->execute([
+                'event_id' => $poll->event_id,
+                'question' => $poll->question
+            ]);
+            
+            $poll->id = (int)$this->db->lastInsertId();
+
+            $stmtOpt = $this->db->prepare("INSERT INTO poll_options (poll_id, option_text) VALUES (:poll_id, :text)");
+            
+            foreach ($poll->options as $option) {
+                $stmtOpt->execute([
+                    'poll_id' => $poll->id,
+                    'text' => $option->text
+                ]);
+                $option->id = (int)$this->db->lastInsertId();
+                $option->poll_id = $poll->id;
+            }
+
+            $this->db->commit();
+            return $poll;
+        } catch (Exception $e) {
+            $this->db->rollBack();
+            throw new Exception("ошибка при создании опроса");
+        }
+    }
+
+    public function getPollsByEventId(int $eventId): array {
+        $stmt = $this->db->prepare("SELECT * FROM polls WHERE event_id = :event_id ORDER BY created_at DESC");
+        $stmt->execute(['event_id' => $eventId]);
+        $pollsData = $stmt->fetchAll();
+
+        $polls = [];
+        foreach ($pollsData as $row) {
+            $poll = Poll::fromArray($row);
+            
+            // достаем варианты ответов и сразу считаем количество голосов для каждого
+            $optStmt = $this->db->prepare("
+                SELECT po.*, COUNT(pv.id) as votes_count 
+                FROM poll_options po 
+                LEFT JOIN poll_votes pv ON po.id = pv.option_id 
+                WHERE po.poll_id = :poll_id 
+                GROUP BY po.id
+            ");
+            $optStmt->execute(['poll_id' => $poll->id]);
+            $optionsData = $optStmt->fetchAll();
+            
+            foreach ($optionsData as $optRow) {
+                $poll->options[] = PollOption::fromArray($optRow);
+            }
+            $polls[] = $poll;
+        }
+        
+        return $polls;
+    }
+
+    public function vote(int $pollId, int $optionId, int $userId): void {
+        // проверяем, не голосовал ли уже этот пользователь в этом опросе
+        $check = $this->db->prepare("SELECT id FROM poll_votes WHERE poll_id = :poll_id AND user_id = :user_id");
+        $check->execute(['poll_id' => $pollId, 'user_id' => $userId]);
+        
+        if ($check->fetch()) {
+            throw new Exception("вы уже проголосовали в этом опросе");
+        }
+
+        $stmt = $this->db->prepare("INSERT INTO poll_votes (poll_id, option_id, user_id, created_at) VALUES (:poll_id, :option_id, :user_id, NOW())");
+        $stmt->execute([
+            'poll_id' => $pollId,
+            'option_id' => $optionId,
+            'user_id' => $userId
+        ]);
+    }
+
+    public function getPollStatsOnly(int $pollId): array {
+        $stmt = $this->db->prepare("
+            SELECT po.id as option_id, COUNT(pv.id) as votes_count 
+            FROM poll_options po 
+            LEFT JOIN poll_votes pv ON po.id = pv.option_id 
+            WHERE po.poll_id = :poll_id 
+            GROUP BY po.id
+        ");
+        $stmt->execute(['poll_id' => $pollId]);
+        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    public function findById(int $id): ?Poll {
+        $stmt = $this->db->prepare("SELECT * FROM polls WHERE id = :id LIMIT 1");
+        $stmt->execute(['id' => $id]);
+        $data = $stmt->fetch();
+        return $data ? Poll::fromArray($data) : null;
+    }
+}
+
+--- UserRepository.php.FullName ---
+
+<?php
+namespace App\Repositories;
+
+use App\Core\Database;
+use App\Models\User;
+use App\Models\UserRole;
+use PDO;
+use Exception;
+
+class UserRepository {
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = Database::getConnection();
+    }
+
+    public function findByEmail(string $email): ?User {
+        $sql = "SELECT u.*, r.code as role_code 
+                FROM users u 
+                JOIN roles r ON u.role_id = r.id 
+                WHERE u.email = :email LIMIT 1";
+        
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['email' => $email]);
+        $data = $stmt->fetch();
+        
+        return $data ? User::fromArray($data) : null;
+    }
+
+    public function create(User $user): User {
+        $sql = "INSERT INTO users (name, email, password_hash, role_id, email_verified, enabled, created_at, updated_at) 
+                VALUES (:name, :email, :password_hash, 
+                       (SELECT id FROM roles WHERE code = :role_code), 
+                       :email_verified, :enabled, NOW(), NOW())";
+        
+        $stmt = $this->db->prepare($sql);
+        
+        $success = $stmt->execute([
+            'name' => $user->name,
+            'email' => $user->email,
+            'password_hash' => $user->password_hash,
+            'role_code' => $user->role->value,
+            'email_verified' => $user->email_verified ? 1 : 0,
+            'enabled' => $user->enabled ? 1 : 0
+        ]);
+
+        if (!$success) {
+            throw new Exception("ошибка при создании пользователя в базе данных");
+        }
+
+        $user->id = (int)$this->db->lastInsertId();
+        return $user;
+    }
+
+    public function verifyEmail(int $userId): void {
+        $stmt = $this->db->prepare("UPDATE users SET email_verified = 1 WHERE id = :id");
+        $stmt->execute(['id' => $userId]);
+    }
+
+    public function getAll(): array {
+        $sql = "SELECT u.*, r.code as role_code 
+                FROM users u 
+                JOIN roles r ON u.role_id = r.id 
+                ORDER BY u.created_at DESC";
+        $stmt = $this->db->query($sql);
+        
+        $users = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $users[] = User::fromArray($row);
+        }
+        return $users;
+    }
+
+    public function updateRole(int $userId, string $roleCode): void {
+        $stmt = $this->db->prepare("UPDATE users SET role_id = (SELECT id FROM roles WHERE code = :role_code) WHERE id = :id");
+        $stmt->execute(['role_code' => $roleCode, 'id' => $userId]);
+    }
+
+    public function updateEnabled(int $userId, bool $enabled): void {
+        $stmt = $this->db->prepare("UPDATE users SET enabled = :enabled WHERE id = :id");
+        $stmt->execute(['enabled' => $enabled ? 1 : 0, 'id' => $userId]);
+    }
+
+    public function findById(int $id): ?User {
+        $sql = "SELECT u.*, r.code as role_code 
+                FROM users u JOIN roles r ON u.role_id = r.id 
+                WHERE u.id = :id LIMIT 1";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute(['id' => $id]);
+        $data = $stmt->fetch();
+        return $data ? User::fromArray($data) : null;
+    }
+}
+
+--- VerificationTokenRepository.php.FullName ---
+
+<?php
+namespace App\Repositories;
+
+use App\Core\Database;
+use PDO;
+
+class VerificationTokenRepository {
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = Database::getConnection();
+    }
+
+    public function create(int $userId, string $token, string $expiresAt): void {
+        $sql = "INSERT INTO email_verification_tokens (user_id, token, expires_at, created_at) 
+                VALUES (:user_id, :token, :expires_at, NOW())";
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([
+            'user_id' => $userId,
+            'token' => $token,
+            'expires_at' => $expiresAt
+        ]);
+    }
+
+    public function findByToken(string $token): ?array {
+        $stmt = $this->db->prepare("SELECT * FROM email_verification_tokens WHERE token = :token LIMIT 1");
+        $stmt->execute(['token' => $token]);
+        $data = $stmt->fetch();
+        return $data ?: null;
+    }
+
+    public function markAsUsed(int $id): void {
+        $stmt = $this->db->prepare("UPDATE email_verification_tokens SET used_at = NOW() WHERE id = :id");
+        $stmt->execute(['id' => $id]);
+    }
+}
+
+--- AdminService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Core\HttpException;
+use App\Models\User;
+use App\Models\UserRole;
+use App\Repositories\UserRepository;
+
+class AdminService {
+    private UserRepository $userRepository;
+    private VerificationTokenRepository $verificationTokenRepository;
+    private EmailService $emailService;
+
+    public function __construct() {
+        $this->userRepository = new UserRepository();
+        $this->verificationTokenRepository = new VerificationTokenRepository();
+        $this->emailService = new EmailService();
+    }
+
+    public function getAllUsers(): array {
+        return $this->userRepository->getAll();
+    }
+
+    public function toggleUserStatus(int $adminId, int $targetUserId): void {
+        if ($adminId === $targetUserId) {
+            throw new HttpException("Нельзя заблокировать самого себя", 400);
+        }
+        $target = $this->userRepository->findById($targetUserId);
+        if (!$target) throw new HttpException("Пользователь не найден", 404);
+
+        $this->userRepository->updateEnabled($targetUserId, !$target->enabled);
+    }
+
+    public function changeUserRole(int $adminId, int $targetUserId, string $newRole): void {
+        if ($adminId === $targetUserId) {
+            throw new HttpException("Нельзя изменить роль самому себе", 400);
+        }
+        $target = $this->userRepository->findById($targetUserId);
+        if (!$target) throw new HttpException("Пользователь не найден", 404);
+        
+        if ($target->role->value === 'ADMIN') {
+            throw new HttpException("Нельзя изменить роль у другого администратора", 403);
+        }
+
+        $this->userRepository->updateRole($targetUserId, $newRole);
+    }
+
+    public function createUser(array $data): void {
+        // Логика аналогична регистрации, но с выбором роли
+        if (empty($data['email']) || empty($data['password'])) {
+            throw new HttpException("Email и пароль обязательны", 400);
+        }
+        if ($this->userRepository->findByEmail($data['email'])) {
+            throw new HttpException("Email уже занят", 409);
+        }
+
+        $user = new User();
+        $user->name = $data['name'] ?? 'Guest';
+        $user->email = $data['email'];
+        $user->password_hash = password_hash($data['password'], PASSWORD_DEFAULT);
+        $user->role = \App\Models\UserRole::from($data['role'] ?? 'USER');
+        $user->email_verified = false;
+        $user->enabled = true;
+
+        $created = $this->userRepository->create($user);
+
+        // Отправка подтверждения
+        $token = bin2hex(random_bytes(16));
+        $expiresAt = (new \DateTimeImmutable('+24 hours'))->format('Y-m-d H:i:s');
+        $this->tokenRepository->create($created->id, $token, $expiresAt);
+        $this->emailService->sendVerificationEmail($created->email, $created->name, $token);
+    }
+}
+
+--- AuthService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Models\User;
+use App\Models\UserRole;
+use App\Repositories\UserRepository;
+use App\Repositories\VerificationTokenRepository;
+use App\Repositories\GuestRepository;
+use App\Core\HttpException;
+use DateTimeImmutable;
+use Firebase\JWT\JWT;
+use App\Core\Config;
+
+class AuthService {
+    private UserRepository $userRepository;
+    private VerificationTokenRepository $tokenRepository;
+    private EmailService $emailService;
+    private GuestRepository $guestRepository;
+
+    public function __construct() {
+        $this->userRepository = new UserRepository();
+        $this->tokenRepository = new VerificationTokenRepository();
+        $this->emailService = new EmailService();
+        $this->guestRepository = new GuestRepository();
+    }
+
+    public function register(array $data): User {
+        if (empty($data['name']) || empty($data['email']) || empty($data['password'])) {
+            throw new HttpException("все поля обязательны", 400);
+        }
+
+        if ($this->userRepository->findByEmail($data['email'])) {
+            throw new HttpException("email уже занят", 409);
+        }
+
+        $user = new User();
+        $user->name = $data['name'];
+        $user->email = $data['email'];
+        $user->password_hash = password_hash($data['password'], PASSWORD_DEFAULT);
+        $user->role = UserRole::USER;
+        $user->email_verified = false;
+        $user->enabled = true;
+
+        $createdUser = $this->userRepository->create($user);
+
+        $token = bin2hex(random_bytes(16));
+        $expiresAt = (new DateTimeImmutable('+24 hours'))->format('Y-m-d H:i:s');
+        
+        $this->tokenRepository->create($createdUser->id, $token, $expiresAt);
+        $this->emailService->sendVerificationEmail($createdUser->email, $createdUser->name, $token);
+
+        return $createdUser;
+    }
+
+    public function login(string $email, string $password): array {
+        $user = $this->userRepository->findByEmail($email);
+        
+        if (!$user) {
+            throw new HttpException("неверный email или пароль", 401);
+        }
+
+        if (!password_verify($password, $user->password_hash)) {
+            throw new HttpException("неверный email или пароль", 401);
+        }
+
+        if (!$user->enabled) {
+            throw new HttpException("ваш аккаунт заблокирован администратором", 403);
+        }
+
+        if (!$user->email_verified) {
+            throw new HttpException("пожалуйста, подтвердите вашу почту. ссылка отправлена на " . $user->email, 403);
+        }
+
+        $jwtConfig = Config::get('jwt');
+        $secretKey = $jwtConfig['secret'];
+        $issuedAt = time();
+        $expirationTime = $issuedAt + $jwtConfig['expiration'];
+
+        $payload = [
+            'iat' => $issuedAt,
+            'exp' => $expirationTime,
+            'sub' => $user->id,
+            'role' => $user->role->value,
+            'email' => $user->email
+        ];
+
+        $token = JWT::encode($payload, $secretKey, 'HS256');
+
+        return [
+            'token' => $token,
+            'expires_in' => $jwtConfig['expiration'],
+            'user' => [
+                'id' => $user->id,
+                'name' => $user->name,
+                'role' => $user->role->value
+            ]
+        ];
+    }
+
+    public function verifyEmail(string $token): void {
+        $tokenData = $this->tokenRepository->findByToken($token);
+        
+        if (!$tokenData) {
+            throw new HttpException("неверный код подтверждения", 400);
+        }
+
+        if ($tokenData['used_at'] !== null) {
+            throw new HttpException("почта уже подтверждена", 400);
+        }
+
+        if (new DateTimeImmutable() > new DateTimeImmutable($tokenData['expires_at'])) {
+            throw new HttpException("срок действия ссылки истек", 400);
+        }
+
+        $this->userRepository->verifyEmail((int)$tokenData['user_id']);
+        $this->tokenRepository->markAsUsed((int)$tokenData['id']);
+
+        $user = $this->userRepository->findById((int)$tokenData['user_id']);
+        if ($user) {
+            $this->guestRepository->linkUserToGuests($user->email, $user->id);
+        }
+    }
+}
+
+--- EmailService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use PHPMailer\PHPMailer\PHPMailer;
+use PHPMailer\PHPMailer\Exception;
+use App\Core\HttpException;
+use App\Core\Config; 
+
+class EmailService {
+    private array $config;
+    private string $appUrl;
+
+    public function __construct() {
+        $this->config = Config::get('smtp');
+        $this->appUrl = Config::get('app_url');
+    }
+
+    public function sendVerificationEmail(string $toEmail, string $toName, string $token): void {
+        $mail = new PHPMailer(true);
+        try {
+            $mail->isSMTP();
+            $mail->Host       = $this->config['host'];
+            $mail->SMTPAuth   = true;
+            $mail->Username   = $this->config['username'];
+            $mail->Password   = $this->config['password'];
+            $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
+            $mail->Port       = $this->config['port'];
+            $mail->CharSet    = 'UTF-8';
+
+            $mail->setFrom($this->config['from_email'], $this->config['from_name']);
+            $mail->addAddress($toEmail, $toName);
+
+            $mail->isHTML(true);
+            $mail->Subject = 'Подтверждение регистрации EventFlow';
+            
+            // Ссылка ведет на фронтенд, который затем отправит токен на наш API
+            $verifyLink = $this->appUrl . '/verify.html?token=' . $token;
+            
+            $mail->Body = "Привет, $toName!<br><br>Для завершения регистрации перейди по ссылке:<br><a href='$verifyLink'>$verifyLink</a>";
+
+            $mail->send();
+        } catch (Exception $e) {
+            throw new HttpException("Не удалось отправить письмо: " . $mail->ErrorInfo, 500);
+        }
+    }
+
+    public function sendInviteEmail(string $toEmail, string $eventTitle, string $guestToken): void {
+        $mail = new PHPMailer(true);
+        try {
+            $mail->isSMTP();
+            $mail->Host       = $this->config['host'];
+            $mail->SMTPAuth   = true;
+            $mail->Username   = $this->config['username'];
+            $mail->Password   = $this->config['password'];
+            $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
+            $mail->Port       = $this->config['port'];
+            $mail->CharSet    = 'UTF-8';
+
+            $mail->setFrom($this->config['from_email'], $this->config['from_name']);
+            $mail->addAddress($toEmail);
+
+            $mail->isHTML(true);
+            $mail->Subject = "Приглашение на мероприятие: $eventTitle";
+            
+            // Ссылка ведет на страницу гостя на фронтенде
+            $inviteLink = $this->appUrl . '/event-guest-view.html?token=' . $guestToken;
+            
+            $mail->Body = "Здравствуйте!<br><br>Вас пригласили на мероприятие <b>$eventTitle</b>.<br>Пожалуйста, подтвердите свое присутствие по ссылке:<br><br><a href='$inviteLink'>$inviteLink</a>";
+
+            $mail->send();
+        } catch (Exception $e) {
+            // Ошибку почты можно логировать, но лучше не прерывать весь процесс
+            error_log("Не удалось отправить приглашение на $toEmail: " . $mail->ErrorInfo);
+        }
+    }
+}
+
+--- EventService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Models\Event;
+use App\Models\EventStatus;
+use App\Repositories\EventRepository;
+use App\Core\HttpException;
+use DateTimeImmutable;
+use Exception;
+use App\Services\InvitationService;
+
+class EventService {
+    private EventRepository $eventRepository;
+    private InvitationService $invitationService;
+
+    public function __construct() {
+        $this->eventRepository = new EventRepository();
+        $this->invitationService = new InvitationService();
+    }
+
+    public function createEvent(int $creatorId, array $data): Event {
+        if (empty($data['title']) || empty($data['starts_at']) || empty($data['address'])) {
+            throw new HttpException("Название, дата начала и адрес обязательны", 400);
+        }
+
+        try {
+            $startsAt = new DateTimeImmutable($data['starts_at']);
+        } catch (Exception $e) {
+            throw new HttpException("Неверный формат даты", 400);
+        }
+
+        if ($startsAt < new DateTimeImmutable()) {
+            throw new HttpException("Мероприятие не может быть создано в прошлом", 400);
+        }
+
+        $event = new Event();
+        $event->creator_id = $creatorId;
+        $event->title = $data['title'];
+        $event->description = $data['description'] ?? null;
+        $event->starts_at = $startsAt;
+        $event->address = $data['address'];
+        $event->lat = isset($data['lat']) ? (float)$data['lat'] : null;
+        $event->lon = isset($data['lon']) ? (float)$data['lon'] : null;
+        $event->status = EventStatus::ACTIVE;
+
+        return $this->eventRepository->create($event);
+    }
+
+    public function getEventById(int $id): Event {
+        $event = $this->eventRepository->findById($id);
+        if (!$event) {
+            throw new HttpException("Мероприятие не найдено", 404);
+        }
+        return $event;
+    }
+
+    public function updateEvent(int $id, int $userId, string $userRole, array $data): Event {
+        $event = $this->getEventById($id);
+
+        if ($event->creator_id !== $userId && $userRole !== 'ADMIN' && $userRole !== 'EDITOR') {
+            throw new HttpException("Вы не можете редактировать чужое мероприятие", 403);
+        }
+
+        // запрет на редактирование мероприятий, которые уже начались или прошли
+        if ($event->starts_at < new DateTimeImmutable()) {
+            throw new HttpException("Нельзя редактировать прошедшее мероприятие", 403);
+        }
+
+        if (!empty($data['title'])) $event->title = $data['title'];
+        if (isset($data['description'])) $event->description = $data['description'];
+        if (!empty($data['address'])) $event->address = $data['address'];
+        
+        if (!empty($data['starts_at'])) {
+            try {
+                $newDate = new DateTimeImmutable($data['starts_at']);
+                // дополнительно запрещаем переносить дату в прошлое
+                if ($newDate < new DateTimeImmutable()) {
+                    throw new HttpException("Нельзя перенести мероприятие на прошедшую дату", 400);
+                }
+                $event->starts_at = $newDate;
+            } catch (Exception $e) {
+                throw new HttpException("Неверный формат даты", 400);
+            }
+        }
+
+        if (isset($data['status'])) {
+            $event->status = \App\Models\EventStatus::from($data['status']);
+        }
+
+        $this->eventRepository->update($event);
+        return $event;
+    }
+
+    public function deleteEvent(int $id, int $userId, string $userRole): void {
+        $event = $this->getEventById($id);
+
+        if ($event->creator_id !== $userId && $userRole !== 'ADMIN') {
+            throw new HttpException("Вы не можете удалить чужое мероприятие", 403);
+        }
+
+        $this->eventRepository->delete($id);
+    }
+
+    public function getDashboardStats(int $userId, string $userEmail): array {
+        $createdStats = $this->eventRepository->getCreatedEventsStats($userId);
+        $invitationStats = $this->invitationService->getUserInvitationStats($userEmail);
+
+        return [
+            'created_events' => $createdStats,
+            'invitations' => $invitationStats
+        ];
+    }
+
+    public function getUserEvents(int $userId, int $page, int $limit): array {
+        $items = $this->eventRepository->getUserEvents($userId, $page, $limit);
+        $total = $this->eventRepository->getUserEventsCount($userId);
+        
+        return [
+            'items' => $items,
+            'total' => $total
+        ];
+    }
+}
+
+--- InvitationService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Models\EventGuest;
+use App\Models\RsvpStatus;
+use App\Repositories\GuestRepository;
+use App\Repositories\EventRepository;
+use App\Repositories\UserRepository;
+use App\Core\HttpException;
+use Exception;
+
+class InvitationService {
+    private GuestRepository $guestRepository;
+    private EventRepository $eventRepository;
+    private UserRepository $userRepository;
+    private EmailService $emailService;
+
+    public function __construct() {
+        $this->guestRepository = new GuestRepository();
+        $this->eventRepository = new EventRepository();
+        $this->userRepository = new UserRepository();
+        $this->emailService = new EmailService();
+    }
+
+    public function inviteGuests(int $eventId, int $userId, string $userRole, ?array $emails): array {
+        if (empty($emails)) {
+            throw new HttpException("необходим массив email адресов", 400);
+        }
+
+        $event = $this->eventRepository->findById($eventId);
+        if (!$event) {
+            throw new HttpException("мероприятие не найдено", 404);
+        }
+
+        if ($event->creator_id !== $userId && $userRole !== 'ADMIN' && $userRole !== 'EDITOR') {
+            throw new HttpException("вы не можете рассылать приглашения на чужое мероприятие", 403);
+        }
+
+        $sentCount = 0;
+        foreach ($emails as $email) {
+            $email = trim($email);
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                continue;
+            }
+
+            $existingUser = $this->userRepository->findByEmail($email);
+
+            $guest = new EventGuest();
+            $guest->event_id = $eventId;
+            $guest->guest_email = $email;
+            $guest->registered_user_id = $existingUser ? $existingUser->id : null;
+            $guest->guest_token = bin2hex(random_bytes(16));
+            $guest->rsvp_status = RsvpStatus::PENDING;
+
+            $this->guestRepository->create($guest);
+            
+            $this->emailService->sendInviteEmail($email, $event->title, $guest->guest_token);
+            $sentCount++;
+        }
+
+        return ['invited_count' => $sentCount];
+    }
+
+    public function getEventByGuestToken(string $token): array {
+        $guest = $this->guestRepository->findByToken($token);
+        if (!$guest) {
+            throw new HttpException("ссылка недействительна или просрочена", 404);
+        }
+
+        $event = $this->eventRepository->findById($guest->event_id);
+        if (!$event) {
+            throw new HttpException("мероприятие не найдено", 404);
+        }
+
+        if ($event->status->value === 'CANCELED') {
+            throw new HttpException("это мероприятие было отменено", 403);
+        }
+
+        return [
+            'event' => $event->toArray(),
+            'guest' => $guest->toArray()
+        ];
+    }
+
+    public function updateRsvp(string $token, ?string $status): void {
+        if (empty($status)) {
+            throw new HttpException("статус обязателен", 400);
+        }
+
+        $guest = $this->guestRepository->findByToken($token);
+        if (!$guest) {
+            throw new HttpException("ссылка недействительна", 404);
+        }
+
+        $event = $this->eventRepository->findById($guest->event_id);
+        if (!$event) {
+            throw new HttpException("мероприятие не найдено", 404);
+        }
+
+        if ($event->status->value === 'CANCELED') {
+            throw new HttpException("это мероприятие было отменено", 403);
+        }
+
+        try {
+            $validStatus = RsvpStatus::from($status);
+        } catch (Exception $e) {
+            throw new HttpException("неверный статус ответа", 400);
+        }
+
+        $this->guestRepository->updateRsvp($guest->id, $validStatus->value);
+    }
+
+    public function getCreatorGuestStats(int $eventId, int $userId, string $userRole): array {
+        $event = $this->eventRepository->findById($eventId);
+        if (!$event) {
+            throw new HttpException("мероприятие не найдено", 404);
+        }
+        if ($event->creator_id !== $userId && $userRole !== 'ADMIN' && $userRole !== 'EDITOR') {
+            throw new HttpException("доступ запрещен", 403);
+        }
+
+        return [
+            'stats' => $this->guestRepository->getRsvpStats($eventId),
+            'guests' => $this->guestRepository->getGuestsList($eventId)
+        ];
+    }
+
+    public function getGuestRsvpStats(string $token): array {
+        $guest = $this->guestRepository->findByToken($token);
+        if (!$guest) {
+            throw new HttpException("ссылка недействительна", 404);
+        }
+        return [
+            'stats' => $this->guestRepository->getRsvpStats($guest->event_id)
+        ];
+    }
+
+    public function getUserInvitationStats(string $email): array {
+        return $this->guestRepository->getUserInvitationStats($email);
+    }
+}
+
+--- PollService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Models\Poll;
+use App\Models\PollOption;
+use App\Repositories\PollRepository;
+use App\Repositories\EventRepository;
+use App\Repositories\GuestRepository;
+use App\Core\HttpException;
+use Exception;
+
+class PollService {
+    private PollRepository $pollRepository;
+    private EventRepository $eventRepository;
+    private GuestRepository $guestRepository;
+
+    public function __construct() {
+        $this->pollRepository = new PollRepository();
+        $this->eventRepository = new EventRepository();
+        $this->guestRepository = new GuestRepository();
+    }
+
+    public function createPoll(int $eventId, int $userId, string $userRole, string $question, ?array $optionsTexts): Poll {
+        if (empty($question) || empty($optionsTexts) || count($optionsTexts) < 2) {
+            throw new HttpException("вопрос и минимум два варианта ответа обязательны", 400);
+        }
+
+        $event = $this->eventRepository->findById($eventId);
+        if (!$event) {
+            throw new HttpException("мероприятие не найдено", 404);
+        }
+
+        if ($event->creator_id !== $userId && $userRole !== 'ADMIN' && $userRole !== 'EDITOR') {
+            throw new HttpException("только создатель может добавлять опросы", 403);
+        }
+
+        $poll = new Poll();
+        $poll->event_id = $eventId;
+        $poll->question = $question;
+
+        foreach ($optionsTexts as $text) {
+            if (empty(trim($text))) continue;
+            
+            $option = new PollOption();
+            $option->text = trim($text);
+            $poll->options[] = $option;
+        }
+
+        if (count($poll->options) < 2) {
+            throw new HttpException("необходимо минимум два заполненных варианта", 400);
+        }
+
+        try {
+            return $this->pollRepository->createPoll($poll);
+        } catch (Exception $e) {
+            throw new HttpException($e->getMessage(), 500);
+        }
+    }
+
+    public function getEventPolls(int $eventId): array {
+        return $this->pollRepository->getPollsByEventId($eventId);
+    }
+
+    public function vote(int $pollId, int $optionId, int $userId, string $userRole): void {
+        if ($optionId <= 0) {
+            throw new HttpException("не выбран вариант ответа", 400);
+        }
+
+        $poll = $this->pollRepository->findById($pollId);
+        if (!$poll) {
+            throw new HttpException("опрос не найден", 404);
+        }
+
+        $event = $this->eventRepository->findById($poll->event_id);
+        
+        if ($event->status->value === 'CANCELED') {
+            throw new HttpException("голосование закрыто: мероприятие отменено", 403);
+        }
+
+        $canManage = $userRole === 'ADMIN' || $userRole === 'EDITOR' || $event->creator_id === $userId;
+        $canVote = $canManage || $this->guestRepository->isUserAcceptedGuest($event->id, $userId);
+
+        if (!$canVote) {
+            throw new HttpException("у вас нет доступа к этому опросу", 403);
+        }
+
+        try {
+            $this->pollRepository->vote($pollId, $optionId, $userId);
+        } catch (Exception $e) {
+            throw new HttpException($e->getMessage(), 400);
+        }
+    }
+
+    public function getPollStats(int $pollId): array {
+        return $this->pollRepository->getPollStatsOnly($pollId);
+    }
+}
+
+--- UploadService.php.FullName ---
+
+<?php
+namespace App\Services;
+
+use App\Core\HttpException;
+use App\Core\Config;
+
+class UploadService {
+    private string $uploadDir;
+    private string $uploadUrl;
+    private int $maxImageSizeMb = 10;
+
+    public function __construct() {
+        $this->uploadDir = Config::get('upload_dir') ?? __DIR__ . '/../../public/uploads/';
+        $this->uploadUrl = Config::get('upload_url') ?? '/uploads/';
+    }
+
+    public function uploadImage(?array $file, int $userId): string {
+        if (!$file || $file['error'] !== UPLOAD_ERR_OK) {
+            throw new HttpException("Файл не был загружен", 400);
+        }
+
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $mimeType = finfo_file($finfo, $file['tmp_name']);
+        finfo_close($finfo);
+
+        if (!in_array($mimeType, ['image/jpeg', 'image/png', 'image/webp'])) {
+            throw new HttpException("Разрешены только форматы JPG, PNG и WEBP", 400);
+        }
+
+        if ($file['size'] > $this->maxImageSizeMb * 1024 * 1024) {
+            throw new HttpException("Размер файла не должен превышать {$this->maxImageSizeMb} МБ", 400);
+        }
+
+        $extension = pathinfo($file['name'], PATHINFO_EXTENSION);
+        // привязываем файл к пользователю через префикс
+        $filename = 'user_' . $userId . '_' . uniqid('poster_') . '.' . $extension;
+        
+        if (!is_dir($this->uploadDir)) {
+            mkdir($this->uploadDir, 0755, true);
+        }
+
+        $destination = rtrim($this->uploadDir, '/') . '/' . $filename;
+        if (!move_uploaded_file($file['tmp_name'], $destination)) {
+            throw new HttpException("Ошибка при сохранении файла", 500);
+        }
+
+        return rtrim($this->uploadUrl, '/') . '/' . $filename;
+    }
+}
